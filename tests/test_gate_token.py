@@ -6,6 +6,7 @@ Real clients run on ``httpx.MockTransport``, so the tests see the wire.
 import json
 import logging
 import sys
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -189,6 +190,102 @@ def test_recall_names_the_refusal_when_the_other_tier_is_down():
     out = json.loads(provider.handle_tool_call("cognee_recall", {"query": "q"}))
     assert "working: unreachable" in out["error"]
     assert "memory gate refused" in out["error"]
+
+
+def test_recall_uses_the_permitted_path_and_gives_compact_rows():
+    seen = []
+
+    def cognee(request):
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json=[{"text": "a", "score": 0.5, "raw": {"text": "a"}}])
+
+    raw = _provider(cognee, _mcp_ok).handle_tool_call("cognee_recall", {"query": "q"})
+    assert seen == [
+        (
+            "/api/v1/recall",
+            {
+                "searchType": "GRAPH_COMPLETION",
+                "datasets": ["main_dataset"],
+                "query": "q",
+                "topK": 10,
+                "onlyContext": False,
+            },
+        )
+    ]
+    assert json.loads(raw)["archive"] == [{"text": "a", "score": 0.5}]
+
+
+def _prefetch(provider):
+    provider.queue_prefetch("q")
+    for thread in list(provider._threads):
+        thread.join(timeout=2)
+
+
+def _prefetch_levels(caplog):
+    return [r.levelno for r in caplog.records if "prefetch failed" in r.getMessage()]
+
+
+def test_refused_prefetches_give_one_warning_in_each_process(monkeypatch, caplog):
+    def refuse(request):
+        return httpx.Response(403)
+
+    provider = _provider(refuse, refuse)
+    monkeypatch.setattr("provider._prefetch_refusal_logged", False)
+    with caplog.at_level(logging.DEBUG):
+        _prefetch(provider)
+        _prefetch(_provider(refuse, refuse))
+    assert _prefetch_levels(caplog) == [logging.WARNING] + [logging.DEBUG] * 3
+    assert TOKEN not in caplog.text
+
+
+def test_a_prefetch_outage_stays_at_debug(monkeypatch, caplog):
+    def down(request):
+        raise httpx.ConnectError("no route")
+
+    provider = _provider(down, down)
+    monkeypatch.setattr("provider._prefetch_refusal_logged", False)
+    with caplog.at_level(logging.DEBUG):
+        _prefetch(provider)
+    assert _prefetch_levels(caplog) == [logging.DEBUG] * 2
+
+
+def _run_cli(monkeypatch, capsys, args, cognee_handler, graphiti_handler):
+    import cli
+
+    config = CogneeConfig(base_url="http://cognee", auth_token=TOKEN)
+    graphiti_config = GraphitiConfig(base_url="http://graphiti", auth_token=TOKEN)
+    tiers = cli._Tiers(
+        working=GraphitiClient(graphiti_config, transport=httpx.MockTransport(graphiti_handler)),
+        archive=CogneeClient(config, transport=httpx.MockTransport(cognee_handler)),
+        archive_config=config,
+        group_id="hermes",
+    )
+    monkeypatch.setattr(cli, "_build_tiers", lambda: tiers)
+    cli._dispatch(args)
+    return capsys.readouterr().out
+
+
+def test_cli_status_separates_a_refusal_from_a_connection_fault(monkeypatch, capsys):
+    def down(request):
+        raise httpx.ConnectError("no route")
+
+    args = SimpleNamespace(cognee_command="status")
+    out = _run_cli(monkeypatch, capsys, args, lambda r: httpx.Response(403), down)
+    working, archive = out.splitlines()
+    assert "UNREACHABLE: no route" in working
+    assert "REFUSED: The memory gate refused GET /api/v1/datasets (HTTP 403)" in archive
+    assert TOKEN not in out
+
+
+def test_cli_recall_prints_the_text_from_the_permitted_path(monkeypatch, capsys):
+    def cognee(request):
+        assert request.url.path == "/api/v1/recall"
+        return httpx.Response(200, json=[{"text": "a document", "raw": {"text": "repeat"}}])
+
+    args = SimpleNamespace(cognee_command="recall", query="q")
+    out = _run_cli(monkeypatch, capsys, args, cognee, _mcp_ok)
+    assert "  - a document" in out
+    assert "repeat" not in out
 
 
 @pytest.mark.parametrize("status", [401, 403])

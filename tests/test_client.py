@@ -50,7 +50,7 @@ def test_working_tier_keys_do_not_leak_into_the_archive_config():
 
 
 import httpx
-from client import CogneeClient
+from client import CogneeClient, compact_results
 
 
 def _client(handler):
@@ -62,34 +62,28 @@ def _client(handler):
 import json
 
 
-def test_search_posts_camelcase_json_and_returns_list():
-    seen = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["url"] = str(request.url)
-        seen["payload"] = json.loads(request.content)
-        return httpx.Response(200, json=[{"text": "a"}, {"text": "b"}])
-
-    client = _client(handler)
-    out = client.search("who am i", search_type="GRAPH_COMPLETION", top_k=3, only_context=True)
-
-    assert seen["url"] == "http://test/api/v1/search"
-    assert seen["payload"] == {
-        "searchType": "GRAPH_COMPLETION",
-        "datasets": ["main_dataset"],
-        "query": "who am i",
-        "topK": 3,
-        "onlyContext": True,
-    }
-    assert out == [{"text": "a"}, {"text": "b"}]
-
-
-def test_search_wraps_non_list_response_in_list():
+def test_recall_wraps_non_list_response_in_list():
     def handler(request):
         return httpx.Response(200, json={"answer": "42"})
 
-    out = _client(handler).search("q", search_type="CHUNKS")
+    out = _client(handler).recall("q", search_type="CHUNKS")
     assert out == [{"answer": "42"}]
+
+
+def test_compact_results_keeps_only_the_useful_fields():
+    row = {
+        "kind": "chunk", "search_type": "CHUNKS", "text": "a", "system_prompt": None,
+        "score": 0.0, "dataset_id": "id", "dataset_name": "main_dataset",
+        "metadata": {}, "raw": {"text": "a", "document_name": "doc.pdf"},
+        "structured": None, "source": "graph",
+    }
+    assert compact_results([row]) == [{"text": "a", "score": 0.0, "document_name": "doc.pdf"}]
+
+
+def test_compact_results_omits_absent_fields_and_accepts_other_shapes():
+    rows = [{"text": "a", "score": None, "metadata": None, "raw": "a"}, {"answer": "42"}, "plain", ""]
+    assert compact_results(rows) == [{"text": "a"}, {"text": "42"}, {"text": "plain"}]
+    assert compact_results([{"other": 1}]) == [{"text": '{"other": 1}'}]
 
 
 def test_remember_posts_multipart_with_session_and_background():

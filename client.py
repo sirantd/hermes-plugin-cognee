@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import re
 from dataclasses import dataclass, field, fields
@@ -50,6 +51,29 @@ def raise_for_status(resp: httpx.Response) -> None:
             response=resp,
         )
     resp.raise_for_status()
+
+
+def compact_results(results: List[Any]) -> List[Dict[str, Any]]:
+    """Keep the text of each recall row, and its score and document name if present.
+
+    A row of ``/api/v1/recall`` also holds ``raw``, which repeats the full row.
+    """
+    rows = []
+    for item in results:
+        if not isinstance(item, dict):
+            if item:
+                rows.append({"text": str(item)})
+            continue
+        text = item.get("text") or item.get("content") or item.get("answer")
+        row: Dict[str, Any] = {"text": text or json.dumps(item)}
+        if item.get("score") is not None:
+            row["score"] = item["score"]
+        for holder in (item.get("metadata"), item.get("raw")):
+            if isinstance(holder, dict) and holder.get("document_name"):
+                row["document_name"] = holder["document_name"]
+                break
+        rows.append(row)
+    return rows
 
 
 @dataclass
@@ -138,32 +162,6 @@ class CogneeClient:
         resp = self._http.post("/api/v1/remember", data=data, files=files)
         raise_for_status(resp)
 
-    def search(
-        self,
-        query: str,
-        *,
-        search_type: str,
-        top_k: int = 10,
-        only_context: bool = False,
-        node_name: Optional[List[str]] = None,
-    ) -> List[Any]:
-        payload: Dict[str, Any] = {
-            "searchType": search_type,
-            "datasets": [self._config.dataset],
-            "query": query,
-            "topK": top_k,
-            "onlyContext": only_context,
-        }
-        # Scope results to specific node_set tags when requested. The cognee REST
-        # API exposes this as `nodeName` (array). Used for agent-scoped prefetch;
-        # omitted for explicit cognee_recall so it can reach the whole dataset.
-        if node_name:
-            payload["nodeName"] = node_name
-        resp = self._http.post("/api/v1/search", json=payload)
-        raise_for_status(resp)
-        data = resp.json()
-        return data if isinstance(data, list) else [data]
-
     def recall(
         self,
         query: str,
@@ -176,9 +174,9 @@ class CogneeClient:
     ) -> List[Any]:
         """Memory-aware search via ``/api/v1/recall``.
 
-        Unlike ``/api/v1/search`` this also covers the server's session cache,
-        so facts remembered with a ``session_id`` are recallable in the same
-        session before the background graph build completes.
+        With a ``session_id`` this also covers the server's session cache, so
+        facts remembered with that id are recallable in the same session before
+        the background graph build completes.
         """
         payload: Dict[str, Any] = {
             "searchType": search_type,
@@ -187,6 +185,9 @@ class CogneeClient:
             "topK": top_k,
             "onlyContext": only_context,
         }
+        # Scope results to specific node_set tags when requested. Used for
+        # agent-scoped prefetch; omitted for explicit cognee_recall so it can
+        # reach the whole dataset.
         if node_name:
             payload["nodeName"] = node_name
         if session_id:

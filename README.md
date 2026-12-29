@@ -57,10 +57,6 @@ The gate refuses each other request. An absent or unknown token gets 401, and a 
 outside the rights gets 403. The token has no right to delete, so `cognee_forget` gives an
 error.
 
-⚠️ `cognee_recall` and `hermes cognee recall` read the archive through
-`POST /api/v1/search`. That path is not in the rights, so the gate refuses the archive
-half when it enforces them.
-
 ⚠️ `cognify_every_n_turns` and `add_buffer_size` are **gone** — nothing written on a
 turn reaches cognee any more, so the periodic cognify tick and the document-add batch
 both went with it. A stale `config.yaml` still loads; the keys are ignored.
@@ -109,7 +105,8 @@ dials must be in the server's `graphiti_mcp_allowed_hosts`.
 ### Reads
 
 - **`cognee_recall` queries both tiers** and returns `working` (RRF-ranked facts from
-  this agent's group) and `archive` (dataset-wide cognee search) separately, plus a
+  this agent's group) and `archive` (dataset-wide, from `POST /api/v1/recall`) separately. An
+  archive row holds `text`, and `score` and `document_name` if they exist. There is also a
   `degraded` list naming any tier that gave no answer. If the memory gate refused a tier,
   `refused` holds the reason. Only a failure of *both* tiers is an error.
 - **Per-turn prefetch** emits one labelled block per tier that returned anything —
@@ -121,7 +118,8 @@ dials must be in the server's `graphiti_mcp_allowed_hosts`.
   and the exact dataset name (it is shared across agents). With `memory_only=true` only
   graph nodes/edges and embeddings are wiped — raw records survive and can be
   re-cognified.
-- Both tiers are best-effort: a down server never breaks a turn.
+- Both tiers are best-effort: a down server never breaks a turn. The first prefetch that
+  the memory gate refuses gives a warning in the log. The later ones are at debug level.
 
 ## CLI
 
@@ -129,6 +127,9 @@ dials must be in the server's `graphiti_mcp_allowed_hosts`.
 hermes cognee status              # reachability + config for both tiers
 hermes cognee recall "<query>"    # one-off recall, printed per tier
 ```
+
+`REFUSED:` shows that the memory gate refused the request. `UNREACHABLE:` shows each other
+failure.
 
 ## Development
 

@@ -23,17 +23,12 @@ class FakeClient:
     def __init__(self, config):
         self.config = config
         self.remembered = []
-        self.searched = []
         self.recalled = []
         self.forgotten = []
         self.search_return = [{"text": "recalled context"}]
 
     def remember(self, texts, *, session_id=None):
         self.remembered.append((list(texts), session_id))
-
-    def search(self, query, *, search_type, top_k=10, only_context=False, node_name=None):
-        self.searched.append((query, search_type, top_k, only_context, node_name))
-        return list(self.search_return)
 
     def recall(self, query, *, search_type, top_k=10, only_context=False, node_name=None, session_id=None):
         self.recalled.append((query, search_type, top_k, only_context, node_name, session_id))
@@ -397,9 +392,8 @@ def test_recall_scopes_the_working_tier_to_this_agents_group():
 def test_recall_leaves_the_archive_query_dataset_wide():
     provider, fake, _ = make_provider()
     provider.handle_tool_call("cognee_recall", {"query": "prefs", "top_k": 4})
-    assert fake.searched[0][1] == "GRAPH_COMPLETION"
-    assert fake.searched[0][2] == 4
-    assert fake.searched[0][4] is None  # not node-scoped — reaches the whole dataset
+    # No node name and no session id — reaches the whole dataset.
+    assert fake.recalled == [("prefs", "GRAPH_COMPLETION", 4, False, None, None)]
 
 
 def test_graphiti_outage_degrades_recall_to_archive_only():
@@ -425,7 +419,7 @@ def test_cognee_outage_degrades_recall_to_working_only():
     def boom(*a, **kw):
         raise RuntimeError("cognee down")
 
-    fake.search = boom
+    fake.recall = boom
     out = json.loads(provider.handle_tool_call("cognee_recall", {"query": "hermes"}))
     assert out["ok"] is True
     assert out["working"] == [{"fact": "hermes runs on bruk"}]
@@ -439,7 +433,7 @@ def test_recall_errors_only_when_both_tiers_are_down():
         raise RuntimeError("everything down")
 
     graphiti.search_facts = boom
-    fake.search = boom
+    fake.recall = boom
     out = json.loads(provider.handle_tool_call("cognee_recall", {"query": "hermes"}))
     assert "error" in out
 

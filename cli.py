@@ -59,9 +59,15 @@ def _build_tiers() -> _Tiers:
 
 
 def _report(label: str, describe) -> None:
-    """Print one tier's line, turning an outage into a message rather than a traceback."""
+    """Print one tier's line, turning a failure into a message rather than a traceback."""
+    try:
+        from .client import GateRefusedError
+    except ImportError:
+        from client import GateRefusedError
     try:
         print(f"{label} OK — {describe()}")
+    except GateRefusedError as exc:
+        print(f"{label} REFUSED: {exc}")
     except Exception as exc:
         print(f"{label} UNREACHABLE: {exc}")
 
@@ -92,6 +98,10 @@ def _cmd_status(args=None) -> None:
 
 
 def _cmd_recall(args) -> None:
+    try:
+        from .client import compact_results
+    except ImportError:
+        from client import compact_results
     tiers = _build_tiers()
     try:
         def working():
@@ -99,10 +109,12 @@ def _cmd_recall(args) -> None:
             return "\n".join(f"  - {f.get('fact', f)}" for f in facts) or "  (nothing)"
 
         def archive():
-            results = tiers.archive.search(
-                args.query, search_type=tiers.archive_config.tool_search_type, top_k=10
+            rows = compact_results(
+                tiers.archive.recall(
+                    args.query, search_type=tiers.archive_config.tool_search_type, top_k=10
+                )
             )
-            return "\n".join(f"  - {r}" for r in results) or "  (nothing)"
+            return "\n".join(f"  - {row['text']}" for row in rows) or "  (nothing)"
 
         _report(f"working (group_id={tiers.group_id})\n", working)
         _report(f"archive (dataset={tiers.archive_config.dataset})\n", archive)
