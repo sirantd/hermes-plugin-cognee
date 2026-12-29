@@ -22,10 +22,10 @@ from typing import Any, Dict, List
 from agent.memory_provider import MemoryProvider
 
 try:
-    from .client import CogneeClient, CogneeConfig
+    from .client import CogneeClient, CogneeConfig, GateRefusedError, compact_results
     from .graphiti_client import GraphitiClient, GraphitiConfig
 except ImportError:  # flat import during standalone unit tests
-    from client import CogneeClient, CogneeConfig
+    from client import CogneeClient, CogneeConfig, GateRefusedError, compact_results
     from graphiti_client import GraphitiClient, GraphitiConfig
 
 logger = logging.getLogger(__name__)
@@ -96,7 +96,8 @@ RECALL_SCHEMA = {
         "Recall context from long-term memory. Queries both tiers and returns "
         "them separately: `working` holds recent temporally-ranked facts from "
         "this agent's sessions, `archive` holds documents, OCR and notes. A "
-        "`degraded` list names any tier that was unreachable."
+        "`degraded` list names any tier that gave no answer. `refused` gives the "
+        "reason if the memory gate refused a tier: that is not an empty result."
     ),
     "parameters": {
         "type": "object",
@@ -143,6 +144,22 @@ FORGET_SCHEMA = {
 
 def _err(message: str) -> str:
     return json.dumps({"error": message})
+
+
+_prefetch_refusal_logged = False
+_prefetch_refusal_lock = threading.Lock()
+
+
+def _log_prefetch_failure(service: str, exc: Exception) -> None:
+    """Log at debug, but give one warning in each process for a refusal of the gate."""
+    global _prefetch_refusal_logged
+    level = logging.DEBUG
+    if isinstance(exc, GateRefusedError):
+        with _prefetch_refusal_lock:
+            if not _prefetch_refusal_logged:
+                _prefetch_refusal_logged = True
+                level = logging.WARNING
+    logger.log(level, "%s prefetch failed: %s", service, exc)
 
 
 class CogneeMemoryProvider(MemoryProvider):
@@ -220,7 +237,7 @@ class CogneeMemoryProvider(MemoryProvider):
             {"key": "base_url", "description": "cognee archive server base URL", "default": "http://truenas.lan:8000"},
             {"key": "dataset", "description": "cognee dataset name", "default": "main_dataset"},
             {"key": "node_set", "description": "node_set partition for this agent", "default": "hermes_agent"},
-            {"key": "auth_token", "description": "Optional bearer token", "secret": True, "env_var": "COGNEE_AUTH_TOKEN"},
+            {"key": "auth_token", "description": "Optional bearer token for cognee and Graphiti", "secret": True, "env_var": "COGNEE_AUTH_TOKEN"},
             {"key": "prefetch_search_type", "description": "SearchType for auto-prefetch", "default": "CHUNKS"},
             {"key": "tool_search_type", "description": "SearchType for cognee_recall", "default": "GRAPH_COMPLETION"},
             {"key": "graphiti_base_url", "description": "Graphiti MCP server base URL (working tier)", "default": "http://truenas.lan:8001"},
@@ -363,22 +380,13 @@ class CogneeMemoryProvider(MemoryProvider):
         self._spawn(self._flush)
 
     @staticmethod
-    def _format_results(results: List[Any], *keys: str) -> str:
-        """Bullet-list results for the prompt, reading the first key each item has.
+    def _format_results(results: List[Dict[str, Any]], key: str) -> str:
+        """Bullet-list results for the prompt.
 
-        The two tiers name their payload differently — Graphiti facts carry
-        ``fact``, cognee items ``text``/``content``/``answer`` — so the caller
-        passes the keys to try, in order.
+        The two tiers name their payload differently — ``fact`` for Graphiti,
+        ``text`` for cognee — so the caller passes the key.
         """
-        lines = []
-        for item in results[:10]:
-            if isinstance(item, dict):
-                text = next((item[k] for k in keys if item.get(k)), None) or json.dumps(item)
-            else:
-                text = str(item)
-            if text:
-                lines.append(f"- {text}")
-        return "\n".join(lines)
+        return "\n".join(f"- {item.get(key) or json.dumps(item)}" for item in results[:10])
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         query = (query or "").strip()
@@ -396,11 +404,10 @@ class CogneeMemoryProvider(MemoryProvider):
                 if formatted:
                     blocks.append(f"<working-memory>\n{formatted}\n</working-memory>")
             except Exception as exc:
-                logger.debug("graphiti prefetch failed: %s", exc)
+                _log_prefetch_failure("graphiti", exc)
             try:
-                # recall (not search) so the session cache is covered too:
-                # facts remembered this session surface before the background
-                # graph build finishes.
+                # The session id covers the session cache too: facts remembered
+                # this session surface before the background graph build finishes.
                 results = self._client.recall(
                     query,
                     search_type=self._config.prefetch_search_type,
@@ -409,11 +416,11 @@ class CogneeMemoryProvider(MemoryProvider):
                     node_name=[self._config.node_set] if self._config.node_set else None,
                     session_id=sid or None,
                 )
-                formatted = self._format_results(results, "text", "content", "answer")
+                formatted = self._format_results(compact_results(results), "text")
                 if formatted:
                     blocks.append(f"<cognee-memory>\n{formatted}\n</cognee-memory>")
             except Exception as exc:
-                logger.debug("cognee prefetch failed: %s", exc)
+                _log_prefetch_failure("cognee", exc)
             if blocks:
                 with self._prefetch_lock:
                     self._prefetch_cache[sid] = "\n".join(blocks)
@@ -443,21 +450,26 @@ class CogneeMemoryProvider(MemoryProvider):
         """
         found: Dict[str, Any] = {tier: [] for tier in _TIERS}
         degraded = []
+        refused: Dict[str, str] = {}
         try:
             found[_WORKING] = self._graphiti.search_facts(
                 query, max_facts=top_k, group_ids=[self._group_id]
             )
         except Exception as exc:
             degraded.append(_WORKING)
+            if isinstance(exc, GateRefusedError):
+                refused[_WORKING] = str(exc)
             logger.warning("graphiti recall failed, degrading to archive only: %s", exc)
         try:
-            found[_ARCHIVE] = self._client.search(
-                query, search_type=search_type, top_k=top_k, only_context=False
+            found[_ARCHIVE] = compact_results(
+                self._client.recall(query, search_type=search_type, top_k=top_k)
             )
         except Exception as exc:
             degraded.append(_ARCHIVE)
+            if isinstance(exc, GateRefusedError):
+                refused[_ARCHIVE] = str(exc)
             logger.warning("cognee recall failed: %s", exc)
-        return {**found, "degraded": degraded}
+        return {**found, "degraded": degraded, "refused": refused}
 
     def handle_tool_call(self, tool_name, args, **kwargs) -> str:
         try:
@@ -482,11 +494,17 @@ class CogneeMemoryProvider(MemoryProvider):
                     top_k=int(args.get("top_k") or 10),
                 )
                 degraded = found.pop("degraded")
+                refused = found.pop("refused")
                 if len(degraded) == len(_TIERS):
+                    if refused:
+                        reasons = "; ".join(f"{t}: {refused.get(t, 'unreachable')}" for t in _TIERS)
+                        return _err(f"no memory tier answered: {reasons}")
                     return _err("both memory tiers are unreachable")
                 out = {"ok": True, **found}
                 if degraded:
                     out["degraded"] = degraded
+                if refused:
+                    out["refused"] = refused
                 return json.dumps(out)
             if tool_name == "cognee_forget":
                 if args.get("confirm") is not True:
