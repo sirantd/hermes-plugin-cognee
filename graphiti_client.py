@@ -12,11 +12,17 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
 import httpx
+
+try:
+    from .client import auth_headers, raise_for_status
+except ImportError:  # flat import during standalone unit tests
+    from client import auth_headers, raise_for_status
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +70,8 @@ class GraphitiConfig:
     # fewer background threads. (The queue itself matters either way — see
     # ``_flush`` in provider.py.)
     episode_buffer_size: int = 1
+    # Comes from ``COGNEE_AUTH_TOKEN`` only, never from the config file.
+    auth_token: str = field(default="", repr=False)
 
     _CONFIG_PREFIX = "graphiti_"
 
@@ -76,7 +84,7 @@ class GraphitiConfig:
         ``base_url`` (cognee) and ``graphiti_base_url`` distinct.
         """
         data = data or {}
-        known = {f.name for f in fields(cls)}
+        known = {f.name for f in fields(cls)} - {"auth_token"}
         kwargs: Dict[str, Any] = {}
         for key, value in data.items():
             if not key.startswith(cls._CONFIG_PREFIX):
@@ -88,6 +96,8 @@ class GraphitiConfig:
 
     @classmethod
     def from_hermes_config(cls) -> "GraphitiConfig":
+        """Read the ``graphiti_`` keys of ``memory.cognee``, and the token that
+        both services share from the ``COGNEE_AUTH_TOKEN`` env var."""
         data: Dict[str, Any] = {}
         try:
             from hermes_cli.config import cfg_get, load_config
@@ -95,7 +105,9 @@ class GraphitiConfig:
             data = cfg_get(load_config(), "memory", "cognee", default={}) or {}
         except Exception:
             logger.debug("Could not load Hermes config for graphiti", exc_info=True)
-        return cls.from_mapping(data)
+        cfg = cls.from_mapping(data)
+        cfg.auth_token = os.environ.get("COGNEE_AUTH_TOKEN", "")
+        return cfg
 
     def resolve_group_id(self, node_set: str) -> str:
         """The group this agent writes to: explicit config wins, else the mapping."""
@@ -114,7 +126,11 @@ class GraphitiClient:
         self._http = httpx.Client(
             base_url=config.base_url,
             timeout=config.request_timeout,
-            headers={"Content-Type": "application/json", "Accept": _MCP_ACCEPT},
+            headers={
+                "Content-Type": "application/json",
+                "Accept": _MCP_ACCEPT,
+                **auth_headers(config.auth_token),
+            },
             transport=transport,
         )
         self._session_id = ""
@@ -238,7 +254,7 @@ class GraphitiClient:
                     },
                 }
             )
-            resp.raise_for_status()
+            raise_for_status(resp)
             self._envelope(resp, request_id)  # surfaces a handshake-level error
             session_id = resp.headers.get("mcp-session-id", "")
             if not session_id:
@@ -281,7 +297,7 @@ class GraphitiClient:
         )
         if resp.status_code == 404:
             raise _SessionExpired(name)
-        resp.raise_for_status()
+        raise_for_status(resp)
         result = self._envelope(resp, request_id).get("result") or {}
         text = _content_text(result)
         if result.get("isError"):

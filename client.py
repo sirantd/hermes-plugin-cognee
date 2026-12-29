@@ -4,12 +4,52 @@ from __future__ import annotations
 
 import io
 import logging
-from dataclasses import dataclass, fields
+import re
+from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# Visible ASCII only. A space, a control character or a non-ASCII character is
+# not valid in the header, and the error of the HTTP library can show the value.
+_TOKEN_RE = re.compile(r"[\x21-\x7e]+")
+
+
+def auth_headers(token: Any) -> Dict[str, str]:
+    """The ``Authorization`` header for ``token``, or no header if it is not a token."""
+    token = str(token or "").strip()
+    if not token:
+        return {}
+    if not _TOKEN_RE.fullmatch(token):
+        logger.warning("COGNEE_AUTH_TOKEN is not a valid token; requests go without a token")
+        return {}
+    return {"Authorization": f"Bearer {token}"}
+
+
+class GateRefusedError(httpx.HTTPStatusError):
+    """The memory gate answered 401 or 403."""
+
+
+_REFUSAL_REASONS = {
+    401: "the token is absent or unknown",
+    403: "the token does not permit this request",
+}
+
+
+def raise_for_status(resp: httpx.Response) -> None:
+    """``resp.raise_for_status()``, but a refusal of the gate gets a clear error."""
+    reason = _REFUSAL_REASONS.get(resp.status_code)
+    if reason:
+        request = resp.request
+        raise GateRefusedError(
+            f"The memory gate refused {request.method} {request.url.path} "
+            f"(HTTP {resp.status_code}): {reason}",
+            request=request,
+            response=resp,
+        )
+    resp.raise_for_status()
 
 
 @dataclass
@@ -17,7 +57,7 @@ class CogneeConfig:
     base_url: str = "http://truenas.lan:8000"
     dataset: str = "main_dataset"
     node_set: str = "hermes_agent"
-    auth_token: str = ""
+    auth_token: str = field(default="", repr=False)
     prefetch_search_type: str = "CHUNKS"
     tool_search_type: str = "GRAPH_COMPLETION"
     request_timeout: float = 30.0
@@ -56,13 +96,10 @@ class CogneeClient:
 
     def __init__(self, config: CogneeConfig, *, transport: Optional[httpx.BaseTransport] = None):
         self._config = config
-        headers = {}
-        if config.auth_token:
-            headers["Authorization"] = f"Bearer {config.auth_token}"
         self._http = httpx.Client(
             base_url=config.base_url,
             timeout=config.request_timeout,
-            headers=headers,
+            headers=auth_headers(config.auth_token),
             transport=transport,
         )
 
@@ -99,7 +136,7 @@ class CogneeClient:
         if session_id:
             data["session_id"] = session_id
         resp = self._http.post("/api/v1/remember", data=data, files=files)
-        resp.raise_for_status()
+        raise_for_status(resp)
 
     def search(
         self,
@@ -123,7 +160,7 @@ class CogneeClient:
         if node_name:
             payload["nodeName"] = node_name
         resp = self._http.post("/api/v1/search", json=payload)
-        resp.raise_for_status()
+        raise_for_status(resp)
         data = resp.json()
         return data if isinstance(data, list) else [data]
 
@@ -155,7 +192,7 @@ class CogneeClient:
         if session_id:
             payload["sessionId"] = session_id
         resp = self._http.post("/api/v1/recall", json=payload)
-        resp.raise_for_status()
+        raise_for_status(resp)
         data = resp.json()
         return data if isinstance(data, list) else [data]
 
@@ -168,10 +205,10 @@ class CogneeClient:
         """
         payload = {"dataset": dataset, "memoryOnly": memory_only}
         resp = self._http.post("/api/v1/forget", json=payload)
-        resp.raise_for_status()
+        raise_for_status(resp)
 
     def list_datasets(self) -> List[Dict[str, Any]]:
         resp = self._http.get("/api/v1/datasets")
-        resp.raise_for_status()
+        raise_for_status(resp)
         data = resp.json()
         return data if isinstance(data, list) else []

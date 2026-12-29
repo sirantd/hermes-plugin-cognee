@@ -22,10 +22,10 @@ from typing import Any, Dict, List
 from agent.memory_provider import MemoryProvider
 
 try:
-    from .client import CogneeClient, CogneeConfig
+    from .client import CogneeClient, CogneeConfig, GateRefusedError
     from .graphiti_client import GraphitiClient, GraphitiConfig
 except ImportError:  # flat import during standalone unit tests
-    from client import CogneeClient, CogneeConfig
+    from client import CogneeClient, CogneeConfig, GateRefusedError
     from graphiti_client import GraphitiClient, GraphitiConfig
 
 logger = logging.getLogger(__name__)
@@ -96,7 +96,8 @@ RECALL_SCHEMA = {
         "Recall context from long-term memory. Queries both tiers and returns "
         "them separately: `working` holds recent temporally-ranked facts from "
         "this agent's sessions, `archive` holds documents, OCR and notes. A "
-        "`degraded` list names any tier that was unreachable."
+        "`degraded` list names any tier that gave no answer. `refused` gives the "
+        "reason if the memory gate refused a tier: that is not an empty result."
     ),
     "parameters": {
         "type": "object",
@@ -220,7 +221,7 @@ class CogneeMemoryProvider(MemoryProvider):
             {"key": "base_url", "description": "cognee archive server base URL", "default": "http://truenas.lan:8000"},
             {"key": "dataset", "description": "cognee dataset name", "default": "main_dataset"},
             {"key": "node_set", "description": "node_set partition for this agent", "default": "hermes_agent"},
-            {"key": "auth_token", "description": "Optional bearer token", "secret": True, "env_var": "COGNEE_AUTH_TOKEN"},
+            {"key": "auth_token", "description": "Optional bearer token for cognee and Graphiti", "secret": True, "env_var": "COGNEE_AUTH_TOKEN"},
             {"key": "prefetch_search_type", "description": "SearchType for auto-prefetch", "default": "CHUNKS"},
             {"key": "tool_search_type", "description": "SearchType for cognee_recall", "default": "GRAPH_COMPLETION"},
             {"key": "graphiti_base_url", "description": "Graphiti MCP server base URL (working tier)", "default": "http://truenas.lan:8001"},
@@ -443,12 +444,15 @@ class CogneeMemoryProvider(MemoryProvider):
         """
         found: Dict[str, Any] = {tier: [] for tier in _TIERS}
         degraded = []
+        refused: Dict[str, str] = {}
         try:
             found[_WORKING] = self._graphiti.search_facts(
                 query, max_facts=top_k, group_ids=[self._group_id]
             )
         except Exception as exc:
             degraded.append(_WORKING)
+            if isinstance(exc, GateRefusedError):
+                refused[_WORKING] = str(exc)
             logger.warning("graphiti recall failed, degrading to archive only: %s", exc)
         try:
             found[_ARCHIVE] = self._client.search(
@@ -456,8 +460,10 @@ class CogneeMemoryProvider(MemoryProvider):
             )
         except Exception as exc:
             degraded.append(_ARCHIVE)
+            if isinstance(exc, GateRefusedError):
+                refused[_ARCHIVE] = str(exc)
             logger.warning("cognee recall failed: %s", exc)
-        return {**found, "degraded": degraded}
+        return {**found, "degraded": degraded, "refused": refused}
 
     def handle_tool_call(self, tool_name, args, **kwargs) -> str:
         try:
@@ -482,11 +488,17 @@ class CogneeMemoryProvider(MemoryProvider):
                     top_k=int(args.get("top_k") or 10),
                 )
                 degraded = found.pop("degraded")
+                refused = found.pop("refused")
                 if len(degraded) == len(_TIERS):
+                    if refused:
+                        reasons = "; ".join(f"{t}: {refused.get(t, 'unreachable')}" for t in _TIERS)
+                        return _err(f"no memory tier answered: {reasons}")
                     return _err("both memory tiers are unreachable")
                 out = {"ok": True, **found}
                 if degraded:
                     out["degraded"] = degraded
+                if refused:
+                    out["refused"] = refused
                 return json.dumps(out)
             if tool_name == "cognee_forget":
                 if args.get("confirm") is not True:

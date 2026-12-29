@@ -42,6 +42,25 @@ tiers' `base_url`s don't collide.
 | `graphiti_group_id` | *(derived from `node_set`)* |
 | `graphiti_episode_buffer_size` | `1` |
 
+**Token.** The plugin sends `COGNEE_AUTH_TOKEN` as `Authorization: Bearer <token>` to
+cognee **and** to Graphiti. There is one token for both services, and no `graphiti_` key
+for it. If the variable is empty or is not a valid token, the plugin sends no header.
+
+The memory gate in front of the two services gives the token of Hermes these rights:
+
+| service | permitted |
+|---|---|
+| cognee | `POST /api/v1/recall` on `main_dataset`; `POST /api/v1/remember` with `node_set` `hermes_agent`; `GET /health`, `/health/detailed` and `/api/v1/datasets` |
+| Graphiti | the tools `get_status`, `search_nodes`, `search_memory_facts`, `get_episodes`, and `add_memory` with `group_id` `hermes` |
+
+The gate refuses each other request. An absent or unknown token gets 401, and a request
+outside the rights gets 403. The token has no right to delete, so `cognee_forget` gives an
+error.
+
+⚠️ `cognee_recall` and `hermes cognee recall` read the archive through
+`POST /api/v1/search`. That path is not in the rights, so the gate refuses the archive
+half when it enforces them.
+
 ⚠️ `cognify_every_n_turns` and `add_buffer_size` are **gone** — nothing written on a
 turn reaches cognee any more, so the periodic cognify tick and the document-add batch
 both went with it. A stale `config.yaml` still loads; the keys are ignored.
@@ -75,7 +94,9 @@ dials must be in the server's `graphiti_mcp_allowed_hosts`.
   per-group sequential worker at roughly ten seconds an episode. The queue exists to
   keep the HTTP call off the turn's critical path and to survive outages: a failure
   requeues only the *undelivered tail*, since resending a delivered episode would
-  duplicate it.
+  duplicate it. A refusal of the memory gate (401 or 403) follows the same path: the log
+  gets a warning, and the next flush sends the episodes again. The queue is in memory and
+  holds 100 episodes, so a long refusal loses the oldest ones and a restart loses all.
 - **`cognee_remember` is the one write path still aimed at cognee** — explicit durable
   facts join the permanent archive, and it is what keeps that tier writable during a
   Graphiti outage. It uses `/api/v1/remember` (server-side add + background cognify),
@@ -89,8 +110,8 @@ dials must be in the server's `graphiti_mcp_allowed_hosts`.
 
 - **`cognee_recall` queries both tiers** and returns `working` (RRF-ranked facts from
   this agent's group) and `archive` (dataset-wide cognee search) separately, plus a
-  `degraded` list naming any tier that was unreachable. Only a *both*-tier outage is an
-  error.
+  `degraded` list naming any tier that gave no answer. If the memory gate refused a tier,
+  `refused` holds the reason. Only a failure of *both* tiers is an error.
 - **Per-turn prefetch** emits one labelled block per tier that returned anything —
   `<working-memory>` and `<cognee-memory>`. The archive half stays scoped to this
   agent's `node_set` and the current `sessionId`; explicit `cognee_recall` is
